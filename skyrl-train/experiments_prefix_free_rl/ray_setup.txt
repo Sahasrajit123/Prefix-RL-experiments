@@ -1,0 +1,17 @@
+--------------------
+Ray runtime started.
+--------------------
+
+Next steps
+  To add another node to this Ray cluster, run
+    ray start --address='172.24.75.251:6479'
+  
+  To connect to this Ray cluster:
+    import ray
+    ray.init()
+  
+  To terminate the Ray runtime, run
+    ray stop
+  
+  To view the status of the cluster, use
+    ray status
