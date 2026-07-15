@@ -17,6 +17,8 @@ docs/api/_autosummary/
 docs/generated/
 docs/_spelling/
 
+skyrl-train/particle_based_filtration
+
 # Documentation cache
 .doctrees/
 .cache/
