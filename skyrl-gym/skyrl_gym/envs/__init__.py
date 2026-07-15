@@ -36,3 +36,12 @@ register(
     id="searchcode",
     entry_point="skyrl_gym.envs.searchcode.env:SearchCodeEnv",
 )
+
+# PrefixRL replication (experiments_prefix_free_rl/ in skyrl-train). Scores
+# prefix_text + completion, not completion alone -- see env.py's docstring. `common` (its one
+# non-stdlib import) is made importable via PYTHONPATH, forwarded by run_prefixrl.sh, not a
+# relative path -- this file lives in a different repo (skyrl-gym) than common.py (skyrl-train).
+register(
+    id="prefix_math",
+    entry_point="skyrl_gym.envs.prefix_math.env:PrefixMathEnv",
+)

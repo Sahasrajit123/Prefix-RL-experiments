@@ -2,8 +2,9 @@
 show_templates.py -- print the ACTUAL rendered prompts for every candidate model.
 
 Do not take anyone's word (mine included) for what a chat template emits. Print it.
-Templates differ between Qwen3 and DeepSeek, and the differences are exactly where this
-project breaks silently.
+Templates differ across model families -- and even within Qwen (Qwen2.5's plain ChatML vs
+Qwen3's think-wrapping hybrid template) -- and the differences are exactly where this project
+breaks silently.
 
     python scripts/show_templates.py
 """
@@ -16,12 +17,16 @@ Q = "Find the smallest n such that n! is divisible by 2^10."
 PREFIX = "By Legendre's formula, the exponent of 2 in n! is"
 
 CANDIDATES = [
-    # Scoped down deliberately: only these two are in play right now. Qwen3-4B-Instruct-2507
-    # and Qwen3-4B-Thinking-2507 ship DIFFERENT stock templates (see git history if reviving
-    # this) and are explicitly out of scope -- do not re-add without re-verifying
-    # qwen_prefix_continuation.jinja2 against them first.
-    ("deepseek-ai/DeepSeek-R1-Distill-Llama-8B", "POLICY   (thinking)"),
-    ("Qwen/Qwen3-4B",                            "prefix src (hybrid)"),
+    # PHASE A models -- both non-thinking, both verified to need NO custom chat_template
+    # (Qwen2.5's stock template has no <think>/reasoning_content handling at all; see
+    # common.py's _needs_qwen3_patch() SCOPE comment). Kept for reference below, commented
+    # out: the earlier thinking-model phase's candidates -- do not re-add without re-verifying
+    # qwen_prefix_continuation.jinja2 against them first (Qwen3-4B-Instruct-2507 and
+    # Qwen3-4B-Thinking-2507 ship yet another, DIFFERENT stock template each).
+    ("Qwen/Qwen2.5-1.5B-Instruct",               "POLICY   (non-thinking)"),
+    ("Qwen/Qwen2.5-Math-7B-Instruct",            "prefix src (non-thinking)"),
+    # ("deepseek-ai/DeepSeek-R1-Distill-Llama-8B", "POLICY   (thinking)"),
+    # ("Qwen/Qwen3-4B",                            "prefix src (hybrid, thinking)"),
 ]
 
 for name, role in CANDIDATES:
@@ -67,8 +72,8 @@ for name, role in CANDIDATES:
         print(f"  ERROR: {e}")
 
     # what common.py's actual pipeline produces for this model, AS the POLICY -- exercises
-    # the same _is_qwen()/qwen_prefix_continuation.jinja2 dispatch build_messages() uses, so
-    # this stays honest if that dispatch logic ever changes.
+    # the same _needs_qwen3_patch()/qwen_prefix_continuation.jinja2 dispatch build_messages()
+    # uses, so this stays honest if that dispatch logic ever changes.
     common.POLICY_MODEL = name
     try:
         no_pre = common.render_policy_prompt(tok, Q, None)
@@ -82,8 +87,11 @@ for name, role in CANDIDATES:
         identical = no_pre == instr_std
         print(f"  no-prefix identical to std? {'YES' if identical else 'NO  <-- BROKEN'}")
         ends_ok = pre.rstrip().endswith("in n! is")
-        tags_ok = pre.count("<think>") == 1 and pre.count("</think>") == 0
-        print(f"  prefixed ends mid-sentence, one open <think>, zero </think>? "
+        # expected <think> count depends on POLICY_THINK_OPEN, not a hardcoded 1 -- see
+        # common.assert_prefix_continuation()'s docstring for why (non-thinking models want 0)
+        want_open = 1 if common.POLICY_THINK_OPEN.startswith("<think>") else 0
+        tags_ok = pre.count("<think>") == want_open and pre.count("</think>") == 0
+        print(f"  prefixed ends mid-sentence, {want_open} open <think>, zero </think>? "
               f"{'YES' if ends_ok and tags_ok else 'NO  <-- BROKEN'}")
         if not (identical and ends_ok and tags_ok):
             print(f"  no_pre={no_pre!r}\n  pre={pre!r}")

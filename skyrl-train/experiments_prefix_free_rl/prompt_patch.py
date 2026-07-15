@@ -63,7 +63,7 @@ if __name__ == "__main__":
     import argparse, sys, os
     sys.path.append(os.path.join(os.path.dirname(__file__), "..", "scripts"))
     import common
-    from common import POLICY_MODEL, build_messages, _is_qwen, _qwen_chat_template
+    from common import POLICY_MODEL, build_messages, _needs_qwen3_patch, _qwen_chat_template
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--selftest", action="store_true")
@@ -77,7 +77,7 @@ if __name__ == "__main__":
     tok = AutoTokenizer.from_pretrained(a.model)
     Q = "Find the smallest positive integer n such that n! is divisible by 2^10."
     P = "Let me think about this. By Legendre's formula, the exponent of 2 in n! is"
-    custom_template = _qwen_chat_template() if _is_qwen(a.model) else None
+    custom_template = _qwen_chat_template() if _needs_qwen3_patch(a.model) else None
 
     print("=" * 70, "\nNO-PREFIX PROMPT:\n" + "=" * 70)
     print(repr(render(tok, build_messages(Q), chat_template=custom_template)))
@@ -93,9 +93,9 @@ if __name__ == "__main__":
               "A turn terminator got appended -- continuation is broken."); ok = False
     if out.count("<think>") > 1:
         print("FAIL: duplicate <think> tag (template opens one AND we opened one). "
-              "If this is a Qwen policy, qwen_prefix_continuation.jinja2 isn't being used -- "
-              "check _is_qwen(common.POLICY_MODEL) and chat_template wiring. Otherwise drop "
-              "the manual '<think>\\n' in common.build_messages."); ok = False
+              "If this is a Qwen3-hybrid policy, qwen_prefix_continuation.jinja2 isn't being "
+              "used -- check _needs_qwen3_patch(common.POLICY_MODEL) and chat_template wiring. "
+              "Otherwise drop the manual '<think>\\n' in common.build_messages."); ok = False
     if out.count("</think>") > 0:
         print("FAIL: prefix got auto-closed with </think> -- generation would resume OUTSIDE "
               "the reasoning block, making the prefix decorative. Check for a template that "

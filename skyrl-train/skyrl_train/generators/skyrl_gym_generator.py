@@ -123,6 +123,14 @@ class SkyRLGymGenerator(GeneratorInterface):
         self.use_conversation_multi_turn = generator_cfg.use_conversation_multi_turn
         # optionally use custom chat template to get loss masks (i.e. for Qwen3)
         self.custom_chat_template = get_custom_chat_template(generator_cfg.chat_template)
+        # HF's apply_chat_template() raises ValueError if both add_generation_prompt=True and
+        # continue_final_message=True are passed together -- they're mutually exclusive by
+        # definition (one starts a fresh assistant turn, the other resumes an unfinished one).
+        # When a caller sets continue_final_message via chat_template_kwargs (e.g. for
+        # prefix-continuation prompts), add_generation_prompt must be forced False at every
+        # call site below, regardless of whatever it would otherwise default to. See
+        # PATCH_NOTES_continue_final_message.txt in the repo root for the full writeup.
+        self._continue_final_message = bool(generator_cfg.chat_template_kwargs.get("continue_final_message", False))
         # get generation prompt ids for the tokenizer if needed
         self.generation_prompt_ids = get_generation_prompt_ids(tokenizer) if self.use_conversation_multi_turn else None
         if self.skyrl_gym_cfg.max_env_workers > 0:
@@ -242,7 +250,9 @@ class SkyRLGymGenerator(GeneratorInterface):
             chat_history,
             # If retokenize_chat_history==True, avoid including the generation prompt in both the
             # prompt_ids and response_ids due to how `response_encodings["input_ids"]` works.
-            add_generation_prompt=not retokenize_chat_history,
+            # Forced False when continue_final_message is set -- see comment on
+            # self._continue_final_message in __init__.
+            add_generation_prompt=(not retokenize_chat_history) and not self._continue_final_message,
             chat_template=self.custom_chat_template if retokenize_chat_history else None,
             tokenize=True,
             **self.generator_cfg.chat_template_kwargs,
@@ -293,7 +303,9 @@ class SkyRLGymGenerator(GeneratorInterface):
                 agent_loop_state.input_ids = self.tokenizer.apply_chat_template(
                     chat_history,
                     chat_template=self.custom_chat_template if retokenize_chat_history else None,
-                    add_generation_prompt=True,
+                    # Forced False when continue_final_message is set -- see comment on
+                    # self._continue_final_message in __init__.
+                    add_generation_prompt=not self._continue_final_message,
                     tokenize=True,
                     **self.generator_cfg.chat_template_kwargs,
                 )

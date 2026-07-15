@@ -11,9 +11,12 @@ an answer, scoring the completion alone silently returns 0 and poisons the advan
 """
 from typing import Any
 from skyrl_gym.envs.base_text_env import BaseTextEnv, BaseTextEnvStepOutput
-import sys, os
-sys.path.append(os.path.join(os.path.dirname(__file__), "..", "scripts"))
-from common import is_correct  # noqa: E402
+# `common` (experiments_prefix_free_rl/common.py) is made importable via PYTHONPATH, set by
+# run_prefixrl.sh (SKYRL_PYTHONPATH_EXPORT=true + PYTHONPATH including experiments_prefix_free_rl/,
+# explicitly forwarded into Ray's runtime env) -- NOT a relative sys.path hack. This file gets
+# copied to skyrl_gym/envs/prefix_math/env.py, a different repo entirely (skyrl-gym, not
+# skyrl-train), so no relative path from __file__ can reach common.py reliably.
+from common import is_correct
 
 
 class PrefixMathEnv(BaseTextEnv):

@@ -1,0 +1,186 @@
+PATCH: continue_final_message vs add_generation_prompt in SkyRLGymGenerator
+=============================================================================
+File patched:  skyrl_train/generators/skyrl_gym_generator.py
+Date:          2026-07-14
+Context:       experiments_prefix_free_rl/ (PrefixRL replication, Phase A)
+Status:        FIXED for the path we actually use (Qwen2.5-1.5B-Instruct,
+                retokenize_chat_history=False). One separate, deeper issue
+                found on a path we do NOT currently use -- documented below,
+                NOT fixed.
+
+
+THE SYMPTOM
+-----------
+Launching training (`bash run_prefixrl.sh`, which sets
+`generator.chat_template_kwargs.continue_final_message=true` globally, as
+required for PrefixRL's prefix-continuation prompts to work at all) crashed
+immediately, before any rollout:
+
+    ValueError: continue_final_message and add_generation_prompt are not
+    compatible. Use continue_final_message when you want the model to
+    continue the final message, and add_generation_prompt when you want to
+    add a header that will prompt it to start a new assistant message
+    instead.
+
+This is HuggingFace's own `apply_chat_template()` refusing the call -- these
+two kwargs are mutually exclusive by definition (one resumes an unfinished
+assistant turn, the other starts a fresh one).
+
+
+ROOT CAUSE
+----------
+`SkyRLGymGenerator.agent_loop()` builds prompts with several
+`tokenizer.apply_chat_template(...)` calls that HARDCODE
+`add_generation_prompt` (either `True`, or `not retokenize_chat_history`)
+and separately splat `**self.generator_cfg.chat_template_kwargs` into the
+same call. Whenever a caller sets `continue_final_message=True` in that
+kwargs dict (which our PrefixRL config does, globally, via
+`run_prefixrl.sh`), the hardcoded `add_generation_prompt=True` collides with
+it at the exact two call sites that are actually reachable for a
+single-turn gym env (our `prefix_math` env: one step, `done=True`
+immediately, no observations returned):
+
+  1. skyrl_gym_generator.py, agent_loop(), ~line 249 (was line 241 before
+     the patch below added lines to __init__):
+         add_generation_prompt=not retokenize_chat_history
+     For our config: `use_conversation_multi_turn=True` (SkyRL default) but
+     `custom_chat_template=None` (Qwen2.5 doesn't need the Qwen3
+     <think>-wrap patch -- see common.py's _needs_qwen3_patch()), so
+     `retokenize_chat_history = use_conversation_multi_turn and
+     custom_chat_template` evaluates to `False`. That makes
+     `add_generation_prompt = not False = True`, which collides with
+     `continue_final_message=True`.
+
+  2. skyrl_gym_generator.py, agent_loop(), ~line 306 (was line 296):
+     inside `if is_step_wise or retokenize_chat_history:`, hardcodes
+         add_generation_prompt=True
+     unconditionally. This branch is NOT reached by our Qwen2.5 config
+     (retokenize_chat_history=False, is_step_wise=False), but WOULD be
+     reached by a Qwen3-hybrid policy config (retokenize_chat_history=True,
+     since generator.chat_template gets set for Qwen3 in run_prefixrl.sh) --
+     same crash, different line, verified with Qwen3-4B's tokenizer +
+     qwen_prefix_continuation.jinja2.
+
+Reproduced directly against the real tokenizers before and after the patch
+(not assumed/inferred from reading code) -- see VERIFICATION below.
+
+
+THE FIX
+-------
+`add_generation_prompt` and `continue_final_message` cannot both be True --
+that's a hard rule, not something specific to our setup. So wherever the
+generator's chat_template_kwargs sets `continue_final_message=True`,
+`add_generation_prompt` must be forced to `False` at every call site,
+regardless of whatever it would otherwise compute to.
+
+Added to `SkyRLGymGenerator.__init__` (right after `self.custom_chat_template`
+is set):
+
+    self._continue_final_message = bool(
+        generator_cfg.chat_template_kwargs.get("continue_final_message", False)
+    )
+
+Then at the two call sites:
+
+  1. (~line 249, agent_loop() initial prompt):
+         add_generation_prompt=(not retokenize_chat_history) and not self._continue_final_message
+
+  2. (~line 306, agent_loop() per-turn re-render for is_step_wise/retokenize_chat_history):
+         add_generation_prompt=not self._continue_final_message
+
+When `continue_final_message` is NOT set (the default, unaffected case),
+`self._continue_final_message` is `False`, so `not self._continue_final_message`
+is `True` -- both call sites reduce to their ORIGINAL behavior exactly. This
+patch is a strict no-op for every existing SkyRL use case that doesn't set
+continue_final_message; it only changes behavior for our new use case.
+
+
+WHY THIS IS CORRECT (not just "makes the crash go away")
+----------------------------------------------------------
+`continue_final_message=True` means: "the last message in the list is an
+UNFINISHED assistant turn -- render it without an end-of-turn token so
+generation resumes exactly where it left off." That is semantically
+INCOMPATIBLE with `add_generation_prompt=True`, which means "the last
+message is COMPLETE -- append a fresh header so the model starts a NEW
+turn." You can't want both a continuation of the current turn and the start
+of a new one on the same render. So forcing `add_generation_prompt=False`
+whenever `continue_final_message=True` isn't a workaround -- it's what
+`add_generation_prompt` should always semantically be here; the previous
+hardcoded values simply never accounted for this option existing.
+
+This also matches (and required verifying separately) the property the
+whole PrefixRL method depends on: gradient/loss must never flow through the
+prefix, only through generated tokens. That's enforced elsewhere in the
+generator by slicing `prompt_ids = agent_loop_state.input_ids[:initial_prompt_length]`
+where `initial_prompt_length = len(initial_input_ids)` is computed from the
+literal array that generation was seeded with (not a re-render, not a fixed
+offset) -- so as long as prompt rendering SUCCEEDS and produces the correct
+prompt (which this patch restores), the existing masking logic downstream
+is already correct. This patch does not touch that masking code at all --
+it only fixes prompt construction so a valid prompt+response can be
+produced in the first place.
+
+
+VERIFICATION PERFORMED
+-----------------------
+1. Reproduced the original crash directly against the real
+   Qwen2.5-1.5B-Instruct tokenizer, using the exact kwargs the (pre-patch)
+   code passed at line 249:
+       tok.apply_chat_template(chat_history, add_generation_prompt=True,
+           chat_template=None, tokenize=True, continue_final_message=True)
+       -> ValueError: continue_final_message and add_generation_prompt are
+          not compatible.
+
+2. After patching, re-ran the same call with the PATCHED kwargs
+   (add_generation_prompt=False) -- succeeds.
+
+3. Also verified the second call site (~line 306) the same way, for BOTH
+   the Qwen2.5 config (retokenize_chat_history=False) and the Qwen3-hybrid
+   config (retokenize_chat_history=True, using
+   experiments_prefix_free_rl/qwen_prefix_continuation.jinja2 as the custom
+   chat_template) -- both succeed post-patch.
+
+4. Traced every OTHER `apply_chat_template` call site in
+   skyrl_gym_generator.py to confirm none of them are reachable for our
+   single-turn `prefix_math` gym env (PrefixMathEnv always returns
+   `observations=[]` and `done=True` after one step):
+     - get_obs_ids_from_obs() (~line 531): guarded by `len(new_obs) > 0`,
+       never true for us (env returns empty observations).
+     - _update_agent_loop_state_with_multiturn_chat_template() (used for our
+       Qwen2.5 path, retokenize_chat_history=False): pure token-in-token-out
+       append, no apply_chat_template call at all.
+     - The `batched=True` code path (~line 643-647): unreachable for us --
+       SkyRL itself raises a ValueError if `chat_template_kwargs` is set
+       together with `batched=True` (`_validate_cfg`, ~line 161), and we
+       need chat_template_kwargs, so batched=True is not an option here.
+
+5. Syntax-checked the patched file (`ast.parse`).
+
+
+A THIRD CONFLICT FOUND -- NOT FIXED, NOT ON OUR CRITICAL PATH
+----------------------------------------------------------------
+While verifying the Qwen3-hybrid (retokenize_chat_history=True) path for
+completeness, found a SEPARATE, deeper incompatibility at the
+`response_encodings = self.tokenizer.apply_chat_template(...)` call in
+agent_loop() (~line 413-423, only reached when retokenize_chat_history=True):
+
+    ValueError: continue_final_message is not compatible with
+    return_assistant_tokens_mask.
+
+Unlike the first two, this isn't fixable by forcing a flag -- that code path
+NEEDS `return_assistant_tokens_mask=True` to compute `loss_mask` (see
+`loss_mask = response_encodings["assistant_masks"]` right after). HF flatly
+disallows combining it with `continue_final_message`. Fixing this properly
+would mean redesigning how loss masks get computed on the
+retokenize_chat_history + continue_final_message combination -- a
+materially bigger change than this patch, out of scope right now.
+
+THIS DOES NOT BLOCK PHASE A: `retokenize_chat_history` is only True when
+`generator.chat_template` is set, which `run_prefixrl.sh` only does for a
+Qwen3-hybrid POLICY_MODEL (matched via `*qwen3*`). The current default
+POLICY_MODEL is `Qwen/Qwen2.5-1.5B-Instruct`, which takes the
+retokenize_chat_history=False path and never reaches this call site.
+
+IF POLICY_MODEL EVER GETS SWITCHED BACK to a Qwen3-hybrid or other
+custom-chat-template thinking model, this WILL crash at that third call
+site, and needs its own separate fix before that config can train.

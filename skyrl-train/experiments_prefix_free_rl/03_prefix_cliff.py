@@ -9,13 +9,13 @@ has no cliff, prefixing buys nothing and no amount of SkyRL config will save you
 This also tells you empirically where to put the cut band. The paper's 40-80% is tuned
 to their models; yours may want a different window.
 
-    python 03_prefix_cliff.py --n-problems 20 --n-samples 32
+    python 03_prefix_cliff.py --n-problems 100 --n-samples 32
 """
 import argparse, os, json
 import numpy as np
 from transformers import AutoTokenizer
 from vllm import LLM, SamplingParams
-from common import POLICY_MODEL, DATA_ROOT, render_prompt, is_correct, jload
+from common import POLICY_MODEL, DATA_ROOT, render_policy_prompt, is_correct, jload
 
 FRACS = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
 
@@ -25,9 +25,15 @@ def main():
     ap.add_argument("--off", default=os.path.join(DATA_ROOT, "off.jsonl"))
     ap.add_argument("--n-problems", type=int, default=20)
     ap.add_argument("--n-samples", type=int, default=32)
-    ap.add_argument("--tp", type=int, default=4)
-    ap.add_argument("--out", default=os.path.join(DATA_ROOT, "cliff.json"))
+    ap.add_argument("--tp", type=int, default=2)
+    ap.add_argument("--out", default=os.path.join(DATA_ROOT, "cliff_diff_config_{datetime}.json"))
+    ap.add_argument("--gpus", default=None,
+                     help="comma-separated GPU ids to restrict to, e.g. '1,2,3,4' "
+                          "(sets CUDA_VISIBLE_DEVICES before vLLM starts)")
     a = ap.parse_args()
+
+    if a.gpus is not None:
+        os.environ["CUDA_VISIBLE_DEVICES"] = a.gpus
 
     tok = AutoTokenizer.from_pretrained(POLICY_MODEL)
     llm = LLM(POLICY_MODEL, tensor_parallel_size=a.tp, max_model_len=32768,
@@ -41,10 +47,10 @@ def main():
         for f in FRACS:
             h = int(f * len(ids))
             prefix = tok.decode(ids[:h]) if h else None
-            prompts.append(render_prompt(tok, r["question"], prefix))
+            prompts.append(render_policy_prompt(tok, r["question"], prefix))
             meta.append((r["uid"], f, prefix or "", r["answer"]))
 
-    sp = SamplingParams(n=a.n_samples, temperature=0.6, top_p=0.95, max_tokens=16384)
+    sp = SamplingParams(n=a.n_samples, temperature=1.0, top_p=1.0, max_tokens=16384) ###temporary change from 0.6 and 0.95
     outs = llm.generate(prompts, sp)
 
     acc = {}

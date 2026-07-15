@@ -672,6 +672,31 @@ def prepare_runtime_environment(cfg: Union[SkyRLConfig, DictConfig]) -> dict[str
         logger.info(f"Exporting `PYTHONPATH` to ray runtime env: {os.environ['PYTHONPATH']}")
         env_vars["PYTHONPATH"] = os.environ["PYTHONPATH"]
 
+    # NOTE: this whole function is a curated allowlist, not a full os.environ passthrough --
+    # only what's explicitly listed here reaches the DEEPEST Ray-spawned subprocesses (e.g.
+    # vLLM's EngineCore, spawned via multiprocessing "spawn" from the AsyncVLLMInferenceEngine
+    # Ray actor -- that actor's own environment is ALREADY limited to whatever this function
+    # returned, so unlisted vars don't propagate even one hop further). Found the hard way:
+    # torch.utils.cpp_extension / triton JIT compilation needs CUDA_HOME and a PATH containing
+    # nvcc, and neither reached EngineCore_DP0 without being listed here explicitly (surfaced
+    # as `PermissionError: [Errno 13] Permission denied: 'nvcc'` -- not a real permission bug,
+    # just PATH/CUDA_HOME being empty in that subprocess). HOME has the same propagation gap
+    # (see run_prefixrl.sh's PATCH_NOTES-adjacent comment on AFS) -- forwarding it here too so
+    # it survives this same multi-hop boundary, not just the outermost Ray task.
+    # HF_HOME/TRANSFORMERS_CACHE: same gap, 4th instance -- surfaced as a ReadTimeoutError
+    # hitting huggingface.co for a file that's actually fully cached locally, because the
+    # cache-dir env vars never reached the subprocess that needed them, so it fell back to
+    # HF's default (empty) cache path and went to the network for everything.
+    # HF_HUB_OFFLINE/TRANSFORMERS_OFFLINE forwarded too so a cache-hit case stays a cache-hit
+    # this deep, instead of still probing the network per-file even with the right cache dir.
+    for var_name in [
+        "HOME", "PATH", "CUDA_HOME",
+        "HF_HOME", "TRANSFORMERS_CACHE", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE",
+    ]:
+        if value := os.environ.get(var_name):
+            logger.info(f"Exporting {var_name} to ray runtime env")
+            env_vars[var_name] = value
+
     return env_vars
 
 

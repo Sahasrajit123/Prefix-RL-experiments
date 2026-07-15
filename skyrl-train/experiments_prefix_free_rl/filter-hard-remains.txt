@@ -1,0 +1,2 @@
+D = 30 hard problems -> /lfs/skampere3/0/sahasras/scratch/data/prefixrl/hard.jsonl
+FILTER_SAMPLES_DRAWN=4848   # log this for the FLOPs axis
