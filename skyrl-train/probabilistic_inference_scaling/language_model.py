@@ -21,9 +21,28 @@ below.
 import asyncio
 from dataclasses import dataclass
 
+from pathlib import Path
+import sys
+
+parent_dir = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(parent_dir))
+
 from skyrl_train.inference_engines.remote_inference_engine import RemoteInferenceEngine
 
 ChatMessage = dict  # {"role": "user" | "assistant", "content": str}
+
+# Substrings vLLM's OpenAI-compatible server uses in its error message when the
+# rendered prompt (system + user + steps-so-far) alone already exceeds --max-model-len --
+# distinct from a generation running out of *output* budget (max_completion_tokens).
+_CONTEXT_LENGTH_ERROR_MARKERS = ("maximum context length", "reduce the length")
+
+
+class ContextLengthExceeded(RuntimeError):
+    """Raised instead of a generic RuntimeError when the input (not output) already
+    overflows the server's context window -- e.g. a particle whose accumulated steps-so-far
+    got too long. Callers that can degrade gracefully (StepGeneration.aforward_batch, which
+    can just treat the particle as stopped) should catch this specifically rather than the
+    plain RuntimeError other chat_completion failures raise."""
 
 
 @dataclass
@@ -100,6 +119,10 @@ class StepLanguageModel:
         async with self._semaphore:
             response = await self._engine.chat_completion({"json": body})
         if "error" in response:
+            error = response["error"]
+            error_message = str(error.get("message", error)) if isinstance(error, dict) else str(error)
+            if any(marker in error_message for marker in _CONTEXT_LENGTH_ERROR_MARKERS):
+                raise ContextLengthExceeded(error_message)
             raise RuntimeError(f"chat_completion failed: {response['error']}")
         return response["choices"][0]["message"]["content"] or ""
 
@@ -110,12 +133,20 @@ class StepLanguageModel:
         max_completion_tokens: int | None = None,
         temperature: float | list[float] | None = None,
         include_stop_str_in_output: bool = True,
+        return_exceptions: bool = False,
     ) -> list[str]:
-        """Batched version of agenerate_one -- fans out concurrently, bounded by max_concurrency."""
+        """Batched version of agenerate_one -- fans out concurrently, bounded by max_concurrency.
+
+        `return_exceptions=True` (used by StepGeneration.aforward_batch, which can degrade a
+        single ContextLengthExceeded into a forced stop for that one particle) puts any raised
+        exception in its corresponding slot instead of letting one failure cancel every sibling
+        request via asyncio.gather -- callers that pass this must check each element themselves.
+        """
         temps = temperature if isinstance(temperature, list) else [temperature] * len(messages_lst)
         return await asyncio.gather(
             *(
                 self.agenerate_one(msgs, stop, max_completion_tokens, t, include_stop_str_in_output)
                 for msgs, t in zip(messages_lst, temps)
-            )
+            ),
+            return_exceptions=return_exceptions,
         )

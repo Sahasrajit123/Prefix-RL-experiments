@@ -31,7 +31,7 @@ from step_generation import StepGeneration
 # there) instead of writing a second grader. See that module's docstrings for why a naive
 # string match on the boxed answer is not good enough (0.5 vs \frac{1}{2}, etc.).
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "experiments_prefix_free_rl"))
-from common import extract_boxed_answer, is_correct, jdump  # noqa: E402
+from common import extract_boxed_answer, is_correct, jdump, jload  # noqa: E402
 
 # Matches experiments_prefix_free_rl/common.py's POLICY_MODEL. Note this differs from the
 # paper/its_hub's own default (Qwen/Qwen2.5-Math-1.5B-Instruct, a math-finetuned variant) --
@@ -103,7 +103,35 @@ def load_math_hard(n: int) -> list[dict]:
     return rows
 
 
+def load_file(path: str, n: int) -> list[dict]:
+    """Local JSONL file, one record per line with (at least) "uid", "question", "answer" --
+    e.g. a filtered/offline-generated pool like experiments_prefix_free_rl/01_filter_hard.py's
+    output, or a light-eval pass@k dump. Any other fields on each row (hard_at, trace,
+    source_model, attempts_to_hit, ...) are dropped -- only {uid, question, answer} is kept,
+    matching every other loader's row shape."""
+    rows = jload(path)
+    out = []
+    for r in rows:
+        missing = {"uid", "question", "answer"} - r.keys()
+        assert not missing, f"{path}: row missing required field(s) {missing}: {r}"
+        out.append({"uid": r["uid"], "question": r["question"], "answer": r["answer"]})
+    return out[:n]
+
+
 DATASET_LOADERS = {"smoke": lambda n: load_smoke()[:n], "math500": load_math500, "math-hard": load_math_hard}
+
+
+def load_problems(dataset: str, n: int) -> list[dict]:
+    """Dispatches --dataset to a named loader in DATASET_LOADERS, or -- if it names an
+    existing file instead -- to load_file() above. This is what lets --dataset take either
+    'math500'/'math-hard'/'smoke' or a path to a local JSONL pool interchangeably."""
+    if dataset in DATASET_LOADERS:
+        return DATASET_LOADERS[dataset](n)
+    if os.path.isfile(dataset):
+        return load_file(dataset, n)
+    raise SystemExit(
+        f"--dataset {dataset!r}: not a known loader ({list(DATASET_LOADERS)}) and not an existing file"
+    )
 
 
 def parse_args():
@@ -120,15 +148,16 @@ def parse_args():
     )
     parser.add_argument("--prm-device", default="cuda:0", help="only used when --prm-backend=hf")
     parser.add_argument("--budget", type=int, default=8, help="number of particles")
-    parser.add_argument("--max-steps", type=int, default=32)
+    parser.add_argument("--max-steps", type=int, default=64)
     parser.add_argument(
         "--dataset",
         default="smoke",
-        choices=list(DATASET_LOADERS),
         help="'smoke' (default) is the fixed TEST_PROMPTS list, ungraded. 'math500'/'math-hard' "
-        "pull real (problem, ground_truth) pairs and report accuracy.",
+        f"pull real (problem, ground_truth) pairs and report accuracy. Anything else naming an "
+        "existing file is loaded as a local JSONL pool of {uid, question, answer, ...} rows "
+        f"(see load_file()). Named loaders: {list(DATASET_LOADERS)}.",
     )
-    parser.add_argument("--num-problems", type=int, default=20, help="only used for --dataset math500/math-hard")
+    parser.add_argument("--num-problems", type=int, default=20, help="only used for --dataset math500/math-hard/<file>")
     parser.add_argument(
         "--concurrency", type=int, default=1, help="number of problems to run particle filtering on concurrently"
     )
@@ -165,7 +194,7 @@ async def main():
     )
     scaling_alg = ParticleFiltering(sg, prm)
 
-    problems = DATASET_LOADERS[args.dataset](args.num_problems)
+    problems = load_problems(args.dataset, args.num_problems)
 
     print(f"Policy:     {args.policy_model} @ {args.policy_endpoint}")
     prm_placement = args.prm_device if args.prm_backend == "hf" else "CUDA_VISIBLE_DEVICES"

@@ -45,6 +45,7 @@ dependencies = [
     "uvicorn",
     "pybind11",
     "setuptools",
+    "math-verify",
 ]
 
 [tool.uv]
@@ -137,7 +138,7 @@ vllm = [
     "torch==2.9.0; sys_platform == 'linux'",
     "flashinfer-python; sys_platform == 'linux'",
     "flashinfer-jit-cache==0.5.3; sys_platform == 'linux'",
-    "torchvision; sys_platform == 'linux'",
+    "torchvision==0.24.0; sys_platform == 'linux'",
 ]
 sglang = [
     "sglang[srt,openai,torch_memory_saver]==0.4.8.post1; sys_platform == 'linux'",  # 0.4.9.post1 causes non-colocate weight broadcast to hang

@@ -155,12 +155,18 @@ class ParticleGibbs:
             return particles
 
         results = await self.sg.aforward_batch(lm, prompt, [p.steps for p in active])
+        assert len(results) == len(active), (
+            f"aforward_batch returned {len(results)} results for {len(active)} active particles"
+        )
         for p, (next_step, is_stopped) in zip(active, results):
             p.steps.append(next_step)
             p.is_stopped = is_stopped
 
         scores = await self.prm.ascore(
             prompt, [self.sg.post_process(p.steps, stopped=True) for p in active]
+        )
+        assert len(scores) == len(active), (
+            f"prm.ascore returned {len(scores)} scores for {len(active)} active particles"
         )
         for p, score in zip(active, scores):
             p.partial_log_weights.append(_inv_sigmoid(score))

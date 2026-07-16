@@ -14,7 +14,7 @@ own `StepLanguageModel.agenerate` instead of its_hub's `AbstractLanguageModel`.
 
 from dataclasses import dataclass
 
-from language_model import ChatMessage, StepLanguageModel
+from language_model import ChatMessage, ContextLengthExceeded, StepLanguageModel
 
 
 def _rstrip_iff_entire(s: str, suffix: str) -> str:
@@ -70,15 +70,28 @@ class StepGeneration:
     async def aforward_batch(
         self, lm: StepLanguageModel, prompt: str, steps_so_far_lst: list[list[str]]
     ) -> list[tuple[str, bool]]:
-        """Generate one more step for a batch of particles sharing the same prompt."""
+        """Generate one more step for a batch of particles sharing the same prompt.
+
+        `return_exceptions=True`: a particle whose accumulated steps-so-far already overflow
+        the server's context window (ContextLengthExceeded) is forced to stop with no
+        additional text, instead of that one particle's overflow crashing the whole batch (and
+        thus the whole run) via asyncio.gather. Any other exception is a real failure and is
+        re-raised.
+        """
         messages_lst = [self._build_messages(prompt, steps) for steps in steps_so_far_lst]
         next_steps = await lm.agenerate(
             messages_lst,
             stop=self.step_token,
             temperature=self.temperature,
             include_stop_str_in_output=self.include_stop_str_in_output,
+            return_exceptions=True,
         )
-        return [
-            (next_step, self._is_stopped(steps_so_far, next_step))
-            for next_step, steps_so_far in zip(next_steps, steps_so_far_lst)
-        ]
+        results = []
+        for next_step, steps_so_far in zip(next_steps, steps_so_far_lst):
+            if isinstance(next_step, ContextLengthExceeded):
+                results.append(("", True))
+            elif isinstance(next_step, BaseException):
+                raise next_step
+            else:
+                results.append((next_step, self._is_stopped(steps_so_far, next_step)))
+        return results

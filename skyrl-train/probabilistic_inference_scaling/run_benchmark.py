@@ -39,6 +39,7 @@ from run_particle_filtering import (
     DEFAULT_POLICY_MODEL,
     DEFAULT_PRM_MODEL,
     STEP_BY_STEP_SYSTEM_PROMPT,
+    load_problems,
 )
 from step_generation import StepGeneration
 
@@ -61,7 +62,12 @@ def parse_args():
     )
     parser.add_argument("--budgets", default="4,8,16,32", help="comma-separated particle/sample counts to sweep")
     parser.add_argument("--methods", default=",".join(METHODS), help=f"comma-separated subset of {METHODS}")
-    parser.add_argument("--dataset", default="math500", choices=list(DATASET_LOADERS))
+    parser.add_argument(
+        "--dataset",
+        default="math500",
+        help=f"named loader ({list(DATASET_LOADERS)}) or a path to a local JSONL pool of "
+        "{uid, question, answer, ...} rows (see run_particle_filtering.load_file()).",
+    )
     parser.add_argument("--num-problems", type=int, default=20)
     parser.add_argument(
         "--num-chains",
@@ -81,8 +87,10 @@ def parse_args():
         "server -- start low (2-4) and raise it only after confirming the PRM backend "
         "handles concurrent scoring calls cleanly on this box.",
     )
-    parser.add_argument("--out", default=None, help="optional path to write the sweep as CSV")
-    parser.add_argument("--out-jsonl-dir", default=None, help="optional dir to dump per-(budget,method) jsonl detail")
+    parser.add_argument("--out", default="sweep.csv", help="path to write the sweep as CSV")
+    parser.add_argument(
+        "--out-jsonl-dir", default="sweep_jsonl", help="dir to dump per-(budget,method) jsonl detail"
+    )
     return parser.parse_args()
 
 
@@ -131,7 +139,7 @@ async def main():
     bon = BestOfN(prm, max_tokens=args.max_tokens)
     infer_fns = {"pf": pf.ainfer, "bon": bon.ainfer}
 
-    problems = DATASET_LOADERS[args.dataset](args.num_problems)
+    problems = load_problems(args.dataset, args.num_problems)
     if not any(r["answer"] is not None for r in problems):
         raise SystemExit("--dataset smoke has no ground truth to benchmark against -- use math500 or math-hard.")
 

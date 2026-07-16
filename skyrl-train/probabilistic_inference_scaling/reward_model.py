@@ -90,6 +90,12 @@ class ProcessRewardModel:
             self._model.model = self._model.model.to(config.device)
         self.aggregation_method = config.aggregation_method
         self.step_separator = config.step_separator
+        # Concurrent particle-filtering runs all share this one instance, but the
+        # underlying vllm.LLM pooling engine's thread-safety under concurrent .score()
+        # calls from multiple threads (via ascore's asyncio.to_thread) has never been
+        # verified -- serialize to rule it out as a source of corrupted/misaligned
+        # batches (see TASK.md's "PRM concurrent-call safety is unverified" gap).
+        self._lock = asyncio.Lock()
 
     def _build_messages(self, prompt: str, response: str) -> list[dict]:
         return [
@@ -113,5 +119,8 @@ class ProcessRewardModel:
 
     async def ascore(self, prompt: str, responses: list[str]) -> list[float]:
         """Runs the (blocking) forward pass in a thread so it doesn't stall the event loop
-        that's concurrently driving policy-LM HTTP calls."""
-        return await asyncio.to_thread(self.score, prompt, responses)
+        that's concurrently driving policy-LM HTTP calls. Serialized via self._lock so
+        concurrent particle-filtering chains never call the shared vllm.LLM instance at
+        the same time."""
+        async with self._lock:
+            return await asyncio.to_thread(self.score, prompt, responses)
