@@ -32,6 +32,7 @@ wrapper around the same propagate/resample loop, not because this port depends o
 """
 
 import copy
+import logging
 import random
 from dataclasses import dataclass, field
 from enum import Enum
@@ -40,6 +41,11 @@ import numpy as np
 
 from language_model import StepLanguageModel
 from reward_model import ProcessRewardModel
+
+# Step-progress logging (see ParticleGibbs.log_steps) goes through this logger rather than
+# print(), so callers can route it to a file instead of the terminal -- see run_benchmark.py's/
+# run_particle_filtering.py's --log-steps-file, which attaches a FileHandler here.
+_logger = logging.getLogger(__name__)
 from step_generation import StepGeneration
 
 
@@ -133,7 +139,10 @@ class ParticleGibbs:
         early_phase: float = 0.5,
         resampling_method: str | ResamplingMethod = ResamplingMethod.MULTINOMIAL,
         temperature_method: str | TemperatureMethod = TemperatureMethod.ESS,
+        resample_every: int = 1,
+        log_steps: bool = False,
     ):
+        assert resample_every >= 1
         self.sg = sg
         self.prm = prm
         self.num_iterations = num_iterations
@@ -142,17 +151,40 @@ class ParticleGibbs:
         self.does_entropic_annealing = does_entropic_annealing
         self.ess_threshold = ess_threshold
         self.max_steps = sg.max_steps
+        # 1 = score (and resample) after every step, matching the reference algorithm this
+        # port is benchmarked against (see run_benchmark.py's docstring: PF vs BoN isolates
+        # exactly "every step" vs "only at the end"). >1 is a deliberate departure from that
+        # reference to cut PRM compute -- each PRM call re-scores the entire trajectory-so-far
+        # (no prefix caching for this PRM's pooling type, see reward_model.py), so total PRM
+        # compute scales roughly with (steps taken)^2; scoring every K-th step instead cuts
+        # that to roughly 1/K, at the cost of letting particles drift up to K steps before
+        # being pruned/duplicated instead of every single step. Always forces one more score
+        # right before the loop ends (see _apropagate) so final selection/resampling never
+        # uses a stale weight from several steps back.
+        self.resample_every = resample_every
         self.early_phase = early_phase
         self.resampling_method = ResamplingMethod(resampling_method)
         self.temperature_method = TemperatureMethod(temperature_method)
+        # Off by default -- a full sweep has many chains running concurrently, and printing
+        # every step of every one of them would flood the terminal. Turn on to see actual
+        # per-step progress (current_step/max_steps, particles still active, whether this
+        # step scored or was skipped under resample_every>1) instead of just per-problem
+        # completion lines -- useful when a run looks stuck and you want to know whether
+        # trajectories are genuinely still progressing or something's actually hung.
+        self.log_steps = log_steps
 
     async def _apropagate(
-        self, lm: StepLanguageModel, particles: list[Particle], prompt: str
-    ) -> list[Particle]:
-        """Advance every non-stopped particle by one step, then score+weight it."""
+        self, lm: StepLanguageModel, particles: list[Particle], prompt: str, step_number: int
+    ) -> tuple[list[Particle], bool]:
+        """Advance every non-stopped particle by one step, then score+weight it -- but only
+        on every self.resample_every-th step, or unconditionally once every particle has
+        stopped (so the final selection always has a fresh score, never one from several
+        steps back). Returns whether scoring happened this call, so the caller knows whether
+        to also resample this step (see ainfer -- scoring and resampling are always paired:
+        no point resampling on stale, unchanged weights)."""
         active = [p for p in particles if not p.is_stopped]
         if not active:
-            return particles
+            return particles, False
 
         results = await self.sg.aforward_batch(lm, prompt, [p.steps for p in active])
         assert len(results) == len(active), (
@@ -162,16 +194,18 @@ class ParticleGibbs:
             p.steps.append(next_step)
             p.is_stopped = is_stopped
 
-        scores = await self.prm.ascore(
-            prompt, [self.sg.post_process(p.steps, stopped=True) for p in active]
-        )
-        assert len(scores) == len(active), (
-            f"prm.ascore returned {len(scores)} scores for {len(active)} active particles"
-        )
-        for p, score in zip(active, scores):
-            p.partial_log_weights.append(_inv_sigmoid(score))
+        should_score = step_number % self.resample_every == 0 or all(p.is_stopped for p in particles)
+        if should_score:
+            scores = await self.prm.ascore(
+                prompt, [self.sg.post_process(p.steps, stopped=True) for p in active]
+            )
+            assert len(scores) == len(active), (
+                f"prm.ascore returned {len(scores)} scores for {len(active)} active particles"
+            )
+            for p, score in zip(active, scores):
+                p.partial_log_weights.append(_inv_sigmoid(score))
 
-        return particles
+        return particles, should_score
 
     def _entropy_n(self, probabilities: np.ndarray) -> float:
         p = np.clip(probabilities, 1e-7, 1 - 1e-7)
@@ -251,6 +285,10 @@ class ParticleGibbs:
     ) -> str | ParticleGibbsResult:
         assert budget % self.num_iterations == 0, "budget must be divisible by num_iterations"
         num_particles = budget // self.num_iterations
+        # Short random tag, not a problem id -- ainfer doesn't know which problem/uid it's
+        # scoring (that lives with the caller in run_benchmark.py), so this just lets you tell
+        # concurrent chains' log lines apart from each other.
+        chain_tag = f"{random.randint(0, 9999):04d}" if self.log_steps else ""
 
         ref_particles: list[Particle] = []
         responses_lst, log_weights_lst, ref_indices_lst, steps_used_lst = [], [], [], []
@@ -263,13 +301,23 @@ class ParticleGibbs:
 
             current_step = 0
             while not all(p.is_stopped for p in particles):
-                particles = await self._apropagate(lm, particles, prompt)
                 current_step += 1
+                particles, did_score = await self._apropagate(lm, particles, prompt, current_step)
+                if self.log_steps:
+                    n_active = sum(not p.is_stopped for p in particles)
+                    _logger.info(
+                        "[pf %s] step %d/%d: %d/%d particles active (%s)",
+                        chain_tag,
+                        current_step,
+                        self.max_steps,
+                        n_active,
+                        len(particles),
+                        "scored" if did_score else "skipped score",
+                    )
+                if not did_score:
+                    continue  # resample_every > 1: no fresh weights this step, nothing to resample on
 
-                log_weights = [
-                    p.log_weight if p.is_stopped else p.partial_log_weights[current_step - 1]
-                    for p in particles
-                ]
+                log_weights = [p.log_weight for p in particles]
                 probabilities = _softmax(log_weights)
 
                 if self.does_entropic_annealing:
@@ -334,6 +382,8 @@ class ParticleFiltering(ParticleGibbs):
         prm: ProcessRewardModel,
         final_response_selection: str | SelectionMethod = SelectionMethod.ARGMAX,
         resampling_method: str | ResamplingMethod = ResamplingMethod.MULTINOMIAL,
+        resample_every: int = 1,
+        log_steps: bool = False,
     ):
         super().__init__(
             sg=sg,
@@ -343,6 +393,8 @@ class ParticleFiltering(ParticleGibbs):
             num_ref_particles=0,
             does_entropic_annealing=False,
             resampling_method=resampling_method,
+            resample_every=resample_every,
+            log_steps=log_steps,
         )
 
     async def ainfer(
@@ -371,6 +423,8 @@ class EntropicParticleFiltering(ParticleGibbs):
         temperature_method: str | TemperatureMethod = TemperatureMethod.ESS,
         ess_threshold: float = 0.5,
         early_phase: float = 0.5,
+        resample_every: int = 1,
+        log_steps: bool = False,
     ):
         super().__init__(
             sg=sg,
@@ -383,6 +437,8 @@ class EntropicParticleFiltering(ParticleGibbs):
             early_phase=early_phase,
             resampling_method=resampling_method,
             temperature_method=temperature_method,
+            resample_every=resample_every,
+            log_steps=log_steps,
         )
 
     async def ainfer(

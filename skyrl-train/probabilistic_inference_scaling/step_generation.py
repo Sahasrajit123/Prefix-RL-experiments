@@ -28,6 +28,15 @@ class StepGeneration:
     stop_token: str | None = None  # e.g. r"\boxed" -- signals the trajectory is done
     temperature: float = 0.8
     include_stop_str_in_output: bool = False
+    # No cap on a single step's length existed anywhere before this: aforward/aforward_batch
+    # never passed max_completion_tokens to the LM, so a single step relied purely on the
+    # model choosing to emit step_token ("\n\n") on its own. Confirmed directly against a real
+    # run: one step degenerated into a ~15,000-32,000 character repeated-digit loop, burning
+    # the whole trajectory's effective token budget while --max-steps only ticked down by 1 --
+    # max_steps counts STEPS, not tokens, so nothing else catches this. None (default) keeps
+    # prior behavior exactly; set to a couple hundred (clean, non-degenerate steps observed in
+    # practice run ~20-90 tokens) to bound the damage a single runaway step can do.
+    max_completion_tokens: int | None = None
 
     def post_process(self, steps: list[str], stopped: bool) -> str:
         """Join steps into the assistant-message text sent back to the LM as context."""
@@ -62,6 +71,7 @@ class StepGeneration:
         next_step = await lm.agenerate_one(
             messages,
             stop=self.step_token,
+            max_completion_tokens=self.max_completion_tokens,
             temperature=self.temperature,
             include_stop_str_in_output=self.include_stop_str_in_output,
         )
@@ -82,6 +92,7 @@ class StepGeneration:
         next_steps = await lm.agenerate(
             messages_lst,
             stop=self.step_token,
+            max_completion_tokens=self.max_completion_tokens,
             temperature=self.temperature,
             include_stop_str_in_output=self.include_stop_str_in_output,
             return_exceptions=True,

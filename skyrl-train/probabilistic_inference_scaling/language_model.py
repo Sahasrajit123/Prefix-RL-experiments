@@ -50,7 +50,15 @@ class StepLMConfig:
     endpoint: str  # host:port of a running vLLM server, e.g. "127.0.0.1:8001"
     model_name: str
     system_prompt: str | None = None
-    max_concurrency: int = 64
+    # Caps concurrent HTTP requests to the policy server, globally across every problem and
+    # chain sharing this one StepLanguageModel instance. 256 matches run_policy_server.sh's
+    # --max-num-seqs 256 -- the server's own concurrent-sequence cap. The old default of 64
+    # silently throttled generation well below what the server can actually handle: a single
+    # particle-filtering problem at --budget 128 alone already wants 128 concurrent
+    # generations per step, 2x the old cap, before even considering multiple concurrent
+    # problems -- so real generation parallelism was capped here, not by the server or the
+    # PRM, regardless of how high --concurrency/--budget were set.
+    max_concurrency: int = 256
 
 
 class StepLanguageModel:
